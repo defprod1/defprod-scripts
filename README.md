@@ -59,13 +59,14 @@ defprod-sync-tests --area-key CORE
 |-----------------------|----------------------------------------------------------------|---------------------------|
 | `--product-id`        | Product ID (or `DEFPROD_PRODUCT_ID` env var)                   | —                         |
 | `--api-url`           | API base URL (or `DEFPROD_API_URL` env var)                    | —                         |
-| `--api-key`           | API key with read-write product scope (or `DEFPROD_API_KEY`)   | —                         |
+| `--api-key`           | API key with read-write product scope. Prefer `DEFPROD_API_KEY` or the env file — see [Keeping the API key safe](#keeping-the-api-key-safe) | — |
 | `--test-dir`          | E2E test directory (or `DEFPROD_TEST_DIR`)                     | `./e2e/areas`             |
 | `--playwright-config` | Playwright config path (or `DEFPROD_PLAYWRIGHT_CONFIG`)        | `./playwright.config.ts`  |
 | `--area-key`          | Narrow scope to a single product area (e.g. `CORE`)            | —                         |
 | `--dry-run`           | Print payload without posting                                  | `false`                   |
 | `--skip-run`          | Check coverage only, do not run tests. Requires `--dry-run`    | `false`                   |
 | `--adopt-only`        | Never run a suite; a suite without `--adopt-report` posts as not run (or `DEFPROD_ADOPT_ONLY=true`) | `false` |
+| `--insecure`          | Skip TLS certificate verification (or `DEFPROD_INSECURE=true`). Last resort — see [TLS certificates](#tls-certificates) | `false` |
 | `--init`              | Interactive setup — writes `.defprod/` config                  | —                         |
 
 The `--dry-run` payload is also handy input for your own tooling: each entry in
@@ -184,8 +185,9 @@ defprod-stamp --list-changes --range "$BEFORE_SHA..$AFTER_SHA"
 | `--note`       | Optional note for the change's event trail                            | —              |
 | `--product-id` | Product ID (or `DEFPROD_PRODUCT_ID`, or `.defprod/defprod.json`)      | —                    |
 | `--api-url`    | API base URL (or `DEFPROD_API_URL`, or `.defprod/defprod.json`)      | —                    |
-| `--api-key`    | API key with read-write product scope (or `DEFPROD_API_KEY`)          | —                    |
+| `--api-key`    | API key with read-write product scope. Prefer `DEFPROD_API_KEY` or the env file — see [Keeping the API key safe](#keeping-the-api-key-safe) | — |
 | `--env-file`   | Explicit env file to load (else `.defprod/defprod.env`)               | `.defprod/defprod.env` |
+| `--insecure`   | Skip TLS certificate verification (or `DEFPROD_INSECURE=true`). Last resort — see [TLS certificates](#tls-certificates) | `false` |
 | `--init`       | Interactive setup — writes `.defprod/` config                         | —                    |
 
 #### CI example (GitHub Actions)
@@ -319,6 +321,42 @@ Any config key can also be supplied as an environment variable or CLI flag:
 | `DEFPROD_PLAYWRIGHT_PROJECTS`| Playwright project(s), comma-separated | `playwrightProjects` |
 | `DEFPROD_TEST_SUITES`        | Multi-suite spec                     | `testSuites`           |
 | `DEFPROD_AREA_KEY`           | Restrict to a single area            | —                      |
+| `DEFPROD_INSECURE`           | `true` skips TLS certificate verification; any other value leaves it on | — (env or env file only) |
+
+### Keeping the API key safe
+
+Give the scripts the API key through `DEFPROD_API_KEY` (a CI secret) or the
+git-ignored `.defprod/defprod.env`, not `--api-key`. A value on the command line
+is visible to every user on the machine (`ps`, `/proc/<pid>/cmdline`) while the
+script runs, and is easily captured in shell history and CI logs. `--api-key`
+still works, for compatibility.
+
+The scripts themselves never put the key in a command's arguments: curl reads
+the `x-api-key` header from a pipe. This needs **curl 7.55 or later**.
+
+### TLS certificates
+
+The DefProd server's TLS certificate is always verified. If you run a DefProd
+server with a self-signed or private-CA certificate, trust that certificate
+rather than turning verification off — curl reads `CURL_CA_BUNDLE`, and
+verification stays on:
+
+```bash
+CURL_CA_BUNDLE=/path/to/your-server-ca.pem npx @defprod/scripts defprod-sync-tests
+```
+
+Only if that is not possible, pass `--insecure` (or set `DEFPROD_INSECURE=true` in
+the environment or your env file). The server's certificate is then not checked,
+so the API key could be intercepted by anyone able to sit between you and the
+server; each run prints a warning to stderr saying so. Only the exact value `true`
+turns verification off. `DEFPROD_INSECURE` is never read from
+`.defprod/defprod.json`: that file is committed, and one person's local setting
+must not turn verification off for everyone.
+
+When verification fails, the scripts say so on stderr and name these options;
+the API key is not sent. `defprod-stamp` still exits 0 (a missed stamp never
+blocks a deploy), except `--list-changes`, which exits 3 because its answer is
+incomplete.
 
 ### Multi-suite mode
 

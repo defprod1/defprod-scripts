@@ -8,12 +8,16 @@
 # (REST API, MCP, CLI) in a single payload.
 #
 # Usage:
-#   ./sync-story-test-status.sh --product-id <id> --api-url <url> --api-key <key> [options]
+#   DEFPROD_API_KEY=<key> ./sync-story-test-status.sh --product-id <id> --api-url <url> [options]
+#   (or put DEFPROD_API_KEY in .defprod/defprod.env — see --api-key below)
 #
 # Options:
 #   --product-id        Product ID (or DEFPROD_PRODUCT_ID env var)
 #   --api-url           API base URL, e.g. https://app.defprod.com/api/v1/rpc (or DEFPROD_API_URL)
-#   --api-key           API key with read-write product scope (or DEFPROD_API_KEY)
+#   --api-key           API key with read-write product scope. Prefer DEFPROD_API_KEY
+#                       or the env file: a value on the command line is visible to
+#                       every user on the machine (ps, /proc) and lands in shell
+#                       history and CI logs. Kept for compatibility.
 #   --test-dir          Single-suite mode: test directory (default ./e2e/areas or DEFPROD_TEST_DIR)
 #   --playwright-config Single-suite mode: Playwright config (default ./playwright.config.ts)
 #   --project           Playwright project(s) to run, comma-separated (default 'chromium',
@@ -38,6 +42,10 @@
 #                       Also readable from DEFPROD_ADOPT_ONLY=true.
 #   --area-key          Narrow scope to a single product area (e.g. CORE)
 #   --env-file          Explicit env file to load (else .defprod/defprod.env, legacy .defprod.env)
+#   --insecure          Do NOT verify the server's TLS certificate (or
+#                       DEFPROD_INSECURE=true, from the environment or the env file;
+#                       only the exact value 'true' turns it on). Last resort — see
+#                       TLS certificates below.
 #   --dry-run           Print payload without posting
 #   --skip-run          Coverage only: walk coverage + test-exemptions WITHOUT
 #                       running tests. Requires --dry-run: a run that measured no
@@ -72,6 +80,16 @@
 # --env-file/DEFPROD_ENV_FILE > .defprod/defprod.env (git-ignored secrets) >
 # .defprod/defprod.json (committed: productId, apiUrl, test config) >
 # legacy .defprod.env.
+#
+# TLS certificates: the server's certificate is verified. For a server with a
+# self-signed or private-CA certificate, trust that certificate rather than
+# turning verification off: CURL_CA_BUNDLE=/path/to/ca.pem keeps verification on.
+# Only if that is not possible, use --insecure / DEFPROD_INSECURE=true; each run
+# then warns on stderr that the API key could be intercepted. DEFPROD_INSECURE is
+# never read from .defprod/defprod.json, which is committed.
+#
+# Requires curl 7.55 or later: the API key is passed to curl as a header file
+# (a pipe), never as a command-line argument.
 #
 set -euo pipefail
 
@@ -262,6 +280,7 @@ ADOPT_ONLY="${DEFPROD_ADOPT_ONLY:-false}"
 AREA_KEY="${DEFPROD_AREA_KEY:-}"
 DRY_RUN=false
 SKIP_RUN=false
+INSECURE_FLAG=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -276,6 +295,7 @@ while [[ $# -gt 0 ]]; do
         --adopt-only)   ADOPT_ONLY=true; shift ;;
         --area-key)     AREA_KEY="$2"; shift 2 ;;
         --env-file)     shift 2 ;;  # already handled in early parse
+        --insecure)     INSECURE_FLAG=true; shift ;;
         --dry-run)      DRY_RUN=true; shift ;;
         --skip-run)     SKIP_RUN=true; shift ;;
         --init)         run_init ;;
@@ -290,7 +310,7 @@ done
 # Validate required args
 if [[ -z "$PRODUCT_ID" ]]; then echo "Error: --product-id or DEFPROD_PRODUCT_ID required" >&2; exit 1; fi
 if [[ -z "$API_URL" ]]; then echo "Error: --api-url or DEFPROD_API_URL required" >&2; exit 1; fi
-if [[ -z "$API_KEY" ]]; then echo "Error: --api-key or DEFPROD_API_KEY required" >&2; exit 1; fi
+if [[ -z "$API_KEY" ]]; then echo "Error: DEFPROD_API_KEY (or --api-key) required" >&2; exit 1; fi
 if [[ "$ADOPT_ONLY" != "true" && "$ADOPT_ONLY" != "false" ]]; then
     echo "Error: DEFPROD_ADOPT_ONLY must be 'true' or 'false', got '$ADOPT_ONLY'" >&2; exit 1
 fi
@@ -354,21 +374,84 @@ if [[ -n "$ADOPT_REPORTS_RAW" ]]; then
     done
 fi
 
+# ---- DefProd API transport ----
+#
+# Every call goes through api_post. Two rules hold for all of them:
+#
+#   * The API key never appears in any process's arguments. Anything in argv is
+#     readable by every local user (ps, /proc/<pid>/cmdline) for as long as the
+#     process runs. curl reads the header from a pipe (`-H @<(...)`, curl 7.55+),
+#     and printf is a bash builtin, so no process is ever started with the key
+#     as an argument and nothing is written to disk.
+#   * The server's certificate is verified. CURL_INSECURE_OPT is `-k` only when
+#     the caller explicitly turned verification off.
+#
+# A transport failure is reported on stderr, without the key, and ends the run.
+
+CURL_VERSION=$(curl --version 2>/dev/null | awk 'NR==1 {print $2}' || true)
+IFS=. read -r CURL_MAJOR CURL_MINOR _ <<< "${CURL_VERSION:-0.0}"
+CURL_MAJOR="${CURL_MAJOR//[!0-9]/}"; CURL_MINOR="${CURL_MINOR//[!0-9]/}"
+if [[ "${CURL_MAJOR:-0}" -lt 7 || ( "${CURL_MAJOR:-0}" -eq 7 && "${CURL_MINOR:-0}" -lt 55 ) ]]; then
+    echo "Error: curl 7.55 or later is required (found: ${CURL_VERSION:-none})" >&2
+    exit 1
+fi
+
+# Only an explicit `true` turns verification off; anything else leaves it on.
+# DEFPROD_INSECURE comes from the environment or an env file only — never from
+# the committed .defprod/defprod.json, where one person's setting would turn
+# verification off for everyone.
+CURL_INSECURE_OPT=""
+if [[ "$INSECURE_FLAG" == "true" || "${DEFPROD_INSECURE:-}" == "true" ]]; then
+    CURL_INSECURE_OPT="-k"
+    echo "Warning: TLS certificate verification is OFF (--insecure / DEFPROD_INSECURE=true): the server's certificate is not checked, so the API key could be intercepted." >&2
+elif [[ -n "${DEFPROD_INSECURE:-}" && "${DEFPROD_INSECURE}" != "false" ]]; then
+    echo "Warning: DEFPROD_INSECURE='${DEFPROD_INSECURE}' ignored — only 'true' turns certificate verification off" >&2
+fi
+
+# Explain a failed curl call on stderr. $1 = curl exit code, $2 = curl's message.
+report_transport_error() {
+    local rc="$1" nl=$'\n' msg
+    msg="${2%%$nl*}"
+    msg="${msg#curl: }"
+    msg="${msg#(*) }"
+    [[ -n "$msg" ]] || msg="no detail"
+    case "$rc" in
+        35|51|53|54|58|59|60|66|77|80|82|83|90|91)
+            if [[ -z "$CURL_INSECURE_OPT" ]]; then
+                echo "Error: TLS certificate verification failed for $API_URL: $msg (curl exit $rc). The API key was not sent. If the server uses a self-signed or private-CA certificate, trust it with CURL_CA_BUNDLE=/path/to/ca.pem (verification stays on); only if that is not possible, use --insecure or DEFPROD_INSECURE=true." >&2
+                return
+            fi
+            ;;
+    esac
+    echo "Error: could not reach the DefProd API at $API_URL: $msg (curl exit $rc)" >&2
+}
+
+# POST one JSON body (a string, or @file) and echo the raw response. Exits the
+# script on a transport failure: every later call would fail the same way.
+api_post() {
+    local out rc
+    # --stderr - folds curl's own error message into the output: on success
+    # there is none, and on failure it is all there is.
+    out=$(curl -sS --stderr - $CURL_INSECURE_OPT -X POST "$API_URL" \
+        -H "Content-Type: application/json" \
+        -H @<(printf 'x-api-key: %s\n' "$API_KEY") \
+        -d "$1") && rc=0 || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        report_transport_error "$rc" "$out"
+        exit 1
+    fi
+    printf '%s' "$out"
+}
+
 # ---- Step 1: Fetch product definition ----
 
 echo "Fetching product definition..."
 
 # Read-only API calls run in all modes (including --dry-run); only the
 # write (syncStoryTestStatus) is suppressed by --dry-run.
-AREAS_JSON=$(curl -sk -X POST "$API_URL" \
-    -H "Content-Type: application/json" \
-    -H "x-api-key: $API_KEY" \
-    -d "{\"name\":\"listAreas\",\"input\":{\"productId\":\"$PRODUCT_ID\"}}" 2>/dev/null)
+AREAS_JSON=$(api_post "{\"name\":\"listAreas\",\"input\":{\"productId\":\"$PRODUCT_ID\"}}")
 
-STORIES_JSON=$(curl -sk -X POST "$API_URL" \
-    -H "Content-Type: application/json" \
-    -H "x-api-key: $API_KEY" \
-    -d "{\"name\":\"listUserStories\",\"input\":{\"productId\":\"$PRODUCT_ID\"}}" 2>/dev/null)
+STORIES_JSON=$(api_post "{\"name\":\"listUserStories\",\"input\":{\"productId\":\"$PRODUCT_ID\"}}")
 
 # Filter to single area if --area-key is set
 if [[ -n "$AREA_KEY" ]]; then
@@ -1095,10 +1178,7 @@ echo ""
 echo "Posting results to DefProd..."
 
 post_payload() {
-    curl -sk -X POST "$API_URL" \
-        -H "Content-Type: application/json" \
-        -H "x-api-key: $API_KEY" \
-        -d "@$1" 2>/dev/null
+    api_post "@$1"
 }
 
 RESPONSE=$(post_payload "$POST_PAYLOAD_FILE")

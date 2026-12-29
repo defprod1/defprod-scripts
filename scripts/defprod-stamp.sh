@@ -80,9 +80,26 @@
 #                       (or DEFPROD_PRODUCT_ID env var, or .defprod/defprod.json).
 #                       Slug-prefixed trailers resolve their own productId.
 #   --api-url           API base URL, e.g. https://app.defprod.com/api/v1/rpc (or DEFPROD_API_URL)
-#   --api-key           API key with read-write product scope (or DEFPROD_API_KEY)
+#   --api-key           API key with read-write product scope. Prefer DEFPROD_API_KEY
+#                       or the env file: a value on the command line is visible to
+#                       every user on the machine (ps, /proc) and lands in shell
+#                       history and CI logs. Kept for compatibility.
 #   --env-file          Explicit env file to load (else .defprod/defprod.env, legacy .defprod.env)
+#   --insecure          Do NOT verify the server's TLS certificate (or
+#                       DEFPROD_INSECURE=true, from the environment or the env file;
+#                       only the exact value 'true' turns it on). Last resort — see
+#                       TLS certificates below.
 #   --init              Interactively write the .defprod/ config and exit
+#
+# TLS certificates: the server's certificate is verified. For a server with a
+# self-signed or private-CA certificate, trust that certificate rather than
+# turning verification off: CURL_CA_BUNDLE=/path/to/ca.pem keeps verification on.
+# Only if that is not possible, use --insecure / DEFPROD_INSECURE=true; each run
+# then warns on stderr that the API key could be intercepted. DEFPROD_INSECURE is
+# never read from .defprod/defprod.json, which is committed.
+#
+# Requires curl 7.55 or later: the API key is passed to curl as a header file
+# (a pipe), never as a command-line argument.
 #
 # Config resolution (first writer wins): CLI flags > exported env vars >
 # --env-file/DEFPROD_ENV_FILE > .defprod/defprod.env (git-ignored secrets) >
@@ -207,6 +224,7 @@ BRANCH=""
 RANGE=""
 NOTE=""
 LIST_CHANGES=0
+INSECURE_FLAG=0
 ENV_FILE_EXPLICIT="${DEFPROD_ENV_FILE:-}"
 
 while [[ $# -gt 0 ]]; do
@@ -224,6 +242,7 @@ while [[ $# -gt 0 ]]; do
         --api-url) export DEFPROD_API_URL="$2"; shift 2 ;;
         --api-key) export DEFPROD_API_KEY="$2"; shift 2 ;;
         --env-file) ENV_FILE_EXPLICIT="$2"; shift 2 ;;
+        --insecure) INSECURE_FLAG=1; shift ;;
         --init) init_env_file ;;
         -h|--help) print_usage; exit 0 ;;
         *) echo "Unknown argument: $1" >&2; echo >&2; print_usage >&2; exit 2 ;;
@@ -273,6 +292,89 @@ if [[ -z "$API_URL" || -z "$API_KEY" ]]; then
     echo "defprod-stamp: missing DEFPROD_API_URL / DEFPROD_API_KEY — skipping stamp" >&2
     exit 0
 fi
+
+# ---------------------------------------------------------------------------
+# DefProd API transport
+# ---------------------------------------------------------------------------
+# Every call goes through api_post. Two rules hold for all of them:
+#
+#   * The API key never appears in any process's arguments. Anything in argv is
+#     readable by every local user (ps, /proc/<pid>/cmdline) for as long as the
+#     process runs. curl reads the header from a pipe (`-H @<(...)`, curl 7.55+),
+#     and printf is a bash builtin, so no process is ever started with the key
+#     as an argument and nothing is written to disk.
+#   * The server's certificate is verified. CURL_INSECURE_OPT is `-k` only when
+#     the caller explicitly turned verification off.
+#
+# A transport failure is reported on stderr, without the key, and api_post
+# returns curl's exit code so the caller can stop: every later call would fail
+# the same way.
+
+# Abort the run after a transport failure. Stamping still exits 0 (a missed
+# stamp never blocks a deploy); a listing exits 3, because its output would be
+# an incomplete answer.
+transport_abort() {
+    if [[ "$LIST_CHANGES" -eq 1 ]]; then
+        echo "defprod-stamp: --list-changes output is INCOMPLETE — the DefProd API could not be reached" >&2
+        exit 3
+    fi
+    echo "defprod-stamp: nothing stamped — the DefProd API could not be reached" >&2
+    exit 0
+}
+
+CURL_VERSION=$(curl --version 2>/dev/null | awk 'NR==1 {print $2}')
+IFS=. read -r CURL_MAJOR CURL_MINOR _ <<< "${CURL_VERSION:-0.0}"
+CURL_MAJOR="${CURL_MAJOR//[!0-9]/}"; CURL_MINOR="${CURL_MINOR//[!0-9]/}"
+if [[ "${CURL_MAJOR:-0}" -lt 7 || ( "${CURL_MAJOR:-0}" -eq 7 && "${CURL_MINOR:-0}" -lt 55 ) ]]; then
+    echo "defprod-stamp: curl 7.55 or later is required (found: ${CURL_VERSION:-none})" >&2
+    transport_abort
+fi
+
+# Only an explicit `true` turns verification off; anything else leaves it on.
+# DEFPROD_INSECURE comes from the environment or an env file only — never from
+# the committed .defprod/defprod.json, where one person's setting would turn
+# verification off for everyone.
+CURL_INSECURE_OPT=""
+if [[ "$INSECURE_FLAG" -eq 1 || "${DEFPROD_INSECURE:-}" == "true" ]]; then
+    CURL_INSECURE_OPT="-k"
+    echo "defprod-stamp: WARNING: TLS certificate verification is OFF (--insecure / DEFPROD_INSECURE=true): the server's certificate is not checked, so the API key could be intercepted." >&2
+elif [[ -n "${DEFPROD_INSECURE:-}" && "${DEFPROD_INSECURE}" != "false" ]]; then
+    echo "defprod-stamp: DEFPROD_INSECURE='${DEFPROD_INSECURE}' ignored — only 'true' turns certificate verification off" >&2
+fi
+
+# Explain a failed curl call on stderr. $1 = curl exit code, $2 = curl's message.
+report_transport_error() {
+    local rc="$1" nl=$'\n' msg
+    msg="${2%%$nl*}"
+    msg="${msg#curl: }"
+    msg="${msg#(*) }"
+    [[ -n "$msg" ]] || msg="no detail"
+    case "$rc" in
+        35|51|53|54|58|59|60|66|77|80|82|83|90|91)
+            if [[ -z "$CURL_INSECURE_OPT" ]]; then
+                echo "defprod-stamp: TLS certificate verification failed for $API_URL: $msg (curl exit $rc). The API key was not sent. If the server uses a self-signed or private-CA certificate, trust it with CURL_CA_BUNDLE=/path/to/ca.pem (verification stays on); only if that is not possible, use --insecure or DEFPROD_INSECURE=true." >&2
+                return
+            fi
+            ;;
+    esac
+    echo "defprod-stamp: could not reach the DefProd API at $API_URL: $msg (curl exit $rc)" >&2
+}
+
+# POST one JSON body (a string, or @file) and echo the raw response.
+api_post() {
+    local out rc
+    # --stderr - folds curl's own error message into the output: on success
+    # there is none, and on failure it is all there is.
+    out=$(curl -sS --stderr - $CURL_INSECURE_OPT -X POST "$API_URL" \
+        -H "Content-Type: application/json" \
+        -H @<(printf 'x-api-key: %s\n' "$API_KEY") \
+        -d "$1") && rc=0 || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        report_transport_error "$rc" "$out"
+        return "$rc"
+    fi
+    printf '%s' "$out"
+}
 
 # ---------------------------------------------------------------------------
 # Correlation: resolve the change key(s) for this stamp
@@ -420,20 +522,14 @@ INCOMPLETE=0
 resolve_product_id_from_slug() {
     local slug="$1"
     local json
-    json=$(curl -sk -X POST "$API_URL" \
-        -H "Content-Type: application/json" \
-        -H "x-api-key: $API_KEY" \
-        -d "{\"name\":\"getProductBySlug\",\"input\":{\"slug\":\"$slug\"}}" 2>/dev/null)
+    json=$(api_post "{\"name\":\"getProductBySlug\",\"input\":{\"slug\":\"$slug\"}}") || return
     echo "$json" | jq -r '.data._id // empty' 2>/dev/null
 }
 
 # POST one RPC and echo the raw response body.
 post_rpc() {
     local name="$1" input="$2"
-    curl -sk -X POST "$API_URL" \
-        -H "Content-Type: application/json" \
-        -H "x-api-key: $API_KEY" \
-        -d "{\"name\":\"$name\",\"input\":$input}" 2>/dev/null
+    api_post "{\"name\":\"$name\",\"input\":$input}"
 }
 
 # ---------------------------------------------------------------------------
@@ -446,7 +542,7 @@ for TOKEN in $KEYS; do
     # fall back to the configured DEFPROD_PRODUCT_ID.
     PID="$PRODUCT_ID"
     if [[ -n "$SLUG" ]]; then
-        RESOLVED=$(resolve_product_id_from_slug "$SLUG")
+        RESOLVED=$(resolve_product_id_from_slug "$SLUG") || transport_abort
         if [[ -n "$RESOLVED" ]]; then
             PID="$RESOLVED"
         elif [[ "$LIST_CHANGES" -eq 1 ]]; then
@@ -470,10 +566,8 @@ for TOKEN in $KEYS; do
         continue
     fi
 
-    CHANGE_JSON=$(curl -sk -X POST "$API_URL" \
-        -H "Content-Type: application/json" \
-        -H "x-api-key: $API_KEY" \
-        -d "{\"name\":\"getChange\",\"input\":{\"productId\":\"$PID\",\"key\":\"$KEY\"}}" 2>/dev/null)
+    CHANGE_JSON=$(api_post "{\"name\":\"getChange\",\"input\":{\"productId\":\"$PID\",\"key\":\"$KEY\"}}") \
+        || transport_abort
     CHANGE_ID=$(echo "$CHANGE_JSON" | jq -r '.data._id // empty' 2>/dev/null)
     if [[ -z "$CHANGE_ID" ]]; then
         echo "defprod-stamp: change $KEY not found in product $PID — skipping" >&2
@@ -573,11 +667,11 @@ for TOKEN in $KEYS; do
         INPUT="{\"changeId\":\"$CHANGE_ID\",\"stage\":\"$STAGE\"$NOTE_FIELD$PROVENANCE_FIELDS,\"oversight\":\"cicd\"}"
         LEGACY_INPUT="{\"changeId\":\"$CHANGE_ID\",\"stage\":\"$STAGE\"$NOTE_FIELD$PROVENANCE_FIELDS,\"driver\":\"cicd\"}"
     fi
-    RESPONSE=$(post_rpc "$ACTION" "$INPUT")
+    RESPONSE=$(post_rpc "$ACTION" "$INPUT") || transport_abort
     ERROR=$(echo "$RESPONSE" | jq -r '.meta.error // false' 2>/dev/null)
     if [[ "$ERROR" == "true" && -n "$LEGACY_INPUT" ]] \
         && echo "$RESPONSE" | jq -r '.error.detail // .error.title // ""' 2>/dev/null | grep -qi 'oversight'; then
-        RESPONSE=$(post_rpc "$ACTION" "$LEGACY_INPUT")
+        RESPONSE=$(post_rpc "$ACTION" "$LEGACY_INPUT") || transport_abort
         ERROR=$(echo "$RESPONSE" | jq -r '.meta.error // false' 2>/dev/null)
     fi
     if [[ "$ERROR" == "true" ]]; then
